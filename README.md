@@ -59,7 +59,7 @@ python src/sample_runs.py                # -> outputs/m1_samples/ (5 images, gri
 
 | Milestone | Focus |
 |---|---|
-| 1 ✅ | Dataset, environment, text-embedding baseline, first samples |
+| 1 | Dataset, environment, text-embedding baseline, first samples |
 | 2 | Text encoder ↔ diffusion integration; tune classifier-free guidance and noise schedule |
 | 3 | FID / Inception Score, CLIP score, parameter sensitivity (guidance, steps, sampler, encoder) |
 | 4 | Final 6–8 page report, gallery, presentation |
