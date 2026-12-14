@@ -1,0 +1,589 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{newtxtext,newtxmath}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[hidelinks]{hyperref}
+\setlength{\textfloatsep}{8pt}
+\setlength{\abovecaptionskip}{3pt}
+\graphicspath{{fig/}}
+
+\begin{document}
+
+\title{From Words to Worlds: Text-to-Image Generation on COCO with Stable Diffusion v1.5}
+
+\author{
+\IEEEauthorblockN{Sankalp Hegde}
+\IEEEauthorblockA{\textit{Northeastern University}\\Boston, MA, USA}
+\and
+\IEEEauthorblockN{Reshma Jose}
+\IEEEauthorblockA{\textit{Northeastern University}\\Boston, MA, USA}
+\and
+\IEEEauthorblockN{Jairaghavendra Sridhar}
+\IEEEauthorblockA{\textit{Northeastern University}\\Boston, MA, USA}
+}
+
+\maketitle
+
+\begin{abstract}
+We built and evaluated a text-to-image pipeline that conditions a pretrained latent diffusion model, Stable
+Diffusion v1.5, on CLIP text embeddings. Using a cleaned set of 4,926 COCO val2017 image-caption pairs, we tuned
+the sampler, step count and classifier-free guidance scale, then evaluated two configurations on 2,048 generated
+images each with FID, KID, Inception Score and CLIPScore. A 10-step DPM-Solver++ sampler came within 0.64 FID of
+the 25-step setting at 2.2$\times$ the speed. A guidance sweep showed a realism-alignment trade-off: KID was lowest
+at $w=3$ while CLIPScore stopped improving after $w=7.5$. On 15 prompts written to target known failure modes, the
+model handled single objects in 12 of 12 images but spatial relations in only 3 of 12, and CLIPScore gave its highest
+scores to compositional images that were mostly wrong. We also describe an interactive demo, a curated gallery, and
+the ethical issues raised by this kind of model.
+\end{abstract}
+
+\begin{IEEEkeywords}
+text-to-image generation, latent diffusion, classifier-free guidance, CLIP, FID, evaluation
+\end{IEEEkeywords}
+
+\section{Introduction}
+Text-to-image diffusion models can now produce convincing images from short descriptions, and open models such as
+Stable Diffusion are widely used outside research. How well these models follow a prompt, and how that should be
+measured, is less settled. A single image can look realistic and still ignore half of the caption, and the metrics
+most often reported do not always notice.
+
+Our project had two goals. The first was practical: integrate a text encoder with a pretrained diffusion model and
+find generation settings that give good images at a reasonable cost. The second was evaluative: measure output
+quality with several complementary metrics on a standard captioned dataset and find out where the model, and the
+metrics, fail. We did not fine-tune any weights. Keeping the model fixed means every difference we report comes from
+generation settings, and every real COCO image remains a valid reference for distribution metrics.
+
+The work was done in four milestones. Milestone 1 built the dataset and a CLIP embedding baseline. Milestone 2
+integrated the text encoder with the diffusion pipeline and tuned guidance, sampler and step count. Milestone 3
+evaluated two configurations at scale and inspected alignment by prompt category. Milestone 4, this report, adds an
+interactive demo, a curated gallery and an ethical reflection. Our main findings are:
+\begin{itemize}
+\item Ten DPM-Solver++ steps are nearly as good as 25 on every metric we measured (FID 33.58 vs.\ 32.94) and
+2.2$\times$ faster.
+\item Guidance trades realism for alignment. KID is lowest at $w=3$, and CLIPScore gains only 0.23 between $w=7.5$
+and $w=15$ while KID gets worse.
+\item The model fails most on spatial relations, attribute binding and unusual role assignments, and CLIPScore does
+not penalize these failures.
+\end{itemize}
+Code, notebooks and results are at
+\url{https://github.com/sankalphegde/ie7615-generative-project}.
+
+\section{Related Work}
+\textbf{Diffusion models.} Denoising diffusion probabilistic models~\cite{ho2020ddpm} generate images by learning to
+reverse a gradual noising process. Latent diffusion~\cite{rombach2022ldm} runs this process in the compressed latent
+space of an autoencoder, which makes training and sampling at $512\times512$ affordable; Stable Diffusion v1.5 is a
+public model of this type trained on LAION image-text pairs~\cite{schuhmann2022laion}. Sampling speed depends on the
+solver. DDIM~\cite{song2021ddim} gave a deterministic sampler that needs far fewer steps than the original
+formulation, DPM-Solver++~\cite{lu2022dpmpp} is a higher-order solver designed for guided sampling, and Karras et
+al.~\cite{karras2022edm} studied noise schedules and step spacing.
+
+\textbf{Conditioning and guidance.} Stable Diffusion conditions its U-Net on the token embeddings of a frozen CLIP
+text encoder~\cite{radford2021clip} through cross-attention. Classifier-free guidance~\cite{ho2022cfg} trades sample
+diversity for prompt fidelity by extrapolating from an unconditional prediction toward a conditional one. Imagen
+\cite{saharia2022imagen} showed that a larger language-model text encoder (T5) improves prompt following more than
+a larger image model.
+
+\textbf{Evaluation.} FID~\cite{heusel2017fid} compares Inception-v3 feature statistics of real and generated images
+and is biased at small sample sizes~\cite{chong2020unbiased}. KID~\cite{binkowski2018kid} is an unbiased
+alternative based on kernel MMD. Inception Score~\cite{salimans2016is} rewards confident and varied class
+predictions without using real images. CLIPScore~\cite{hessel2021clipscore} measures image-text cosine similarity
+in CLIP space. Several studies show that CLIP-style models behave like bags of words and ignore word order and
+relations~\cite{yuksekgonul2023bow}, which motivated compositional benchmarks such as T2I-CompBench
+\cite{huang2023t2icompbench} and GenEval~\cite{ghosh2023geneval}. Attend-and-Excite~\cite{chefer2023attend} targets
+one of these failures, objects that are mentioned but not generated, by adjusting cross-attention at inference time.
+
+\section{Dataset}
+We used COCO 2017 validation~\cite{lin2014coco}: 5,000 everyday photographs with 25,014 human captions. In
+Milestone 1 we normalized whitespace and punctuation, removed duplicate captions per image, and dropped captions
+shorter than 5 or longer than 40 words, so every kept caption fits in CLIP's 77-token context (mean 12.8 tokens).
+Images were verified, converted to RGB (10 were greyscale), filtered to a short side of at least 256~px (42
+removed), and center-cropped and resized to $512\times512$, the native resolution of the generator. This gave 4,958
+images with 24,788 captions.
+
+For the Milestone 3 evaluation the set was rebuilt with one change: an aspect-ratio limit of 2:1, so that center
+cropping does not cut away most of a panoramic image. This left \textbf{4,926 image-caption pairs}. Each image keeps
+one caption, the longest one that passes the filters, since longer captions describe more of the scene. Captions were
+shuffled with a fixed seed. Real and generated images were both stored as JPEG at quality 95 so that compression
+affects both sets equally. The COCO images themselves are not redistributed in our repository.
+
+As a sanity check on the text side, Milestone 1 embedded every pair with CLIP ViT-B/32. Matched image-caption pairs
+had a mean cosine similarity of 0.305 against 0.154 for random pairs, and caption-to-image retrieval reached R@1 of
+51.5\% on 1,000 pairs (29.5\% on all 4,958). The captions are therefore well aligned with their images, which
+matters later when we compare generated and real images under the same captions.
+
+\section{Method}
+\subsection{Pipeline}
+Fig.~\ref{fig:pipeline} shows the generation pipeline. A prompt is tokenized and encoded by the CLIP ViT-L/14 text
+encoder into a $77\times768$ sequence of hidden states, one vector per token. A variational autoencoder maps images
+to $64\times64\times4$ latents. Starting from Gaussian noise in this latent space, the U-Net predicts the noise at
+each step while attending to the text embedding through cross-attention, and the scheduler uses that prediction to
+take a step toward a clean latent. The VAE decoder then maps the final latent to a $512\times512$ image.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=2.5mm, every node/.style={font=\footnotesize},
+  box/.style={draw, rounded corners=1pt, align=center, minimum height=9mm, inner sep=2pt},
+  arr/.style={-{Latex[length=1.6mm]}}]
+\node[box, text width=10mm] (p) {Prompt};
+\node[box, right=of p, text width=14mm] (c) {CLIP\\ViT-L/14};
+\node[box, right=9mm of c, text width=15mm] (u) {U-Net\\+ scheduler};
+\node[box, right=of u, text width=10mm] (v) {VAE\\decoder};
+\node[box, right=of v, text width=10mm] (i) {Image\\512$^2$};
+\node[box, below=4mm of u, text width=15mm] (n) {Noise\\$64{\times}64{\times}4$};
+\draw[arr] (p) -- (c);
+\draw[arr] (c) -- node[above, font=\scriptsize]{$77{\times}768$} (u);
+\draw[arr] (u) -- (v);
+\draw[arr] (v) -- (i);
+\draw[arr] (n) -- (u);
+\end{tikzpicture}
+\caption{Generation pipeline. The U-Net runs for 10 or 25 steps and attends to the CLIP embedding through
+cross-attention.}
+\label{fig:pipeline}
+\end{figure}
+
+With classifier-free guidance, each step evaluates the U-Net twice, once on the prompt embedding $c$ and once on the
+embedding of the empty prompt $\emptyset$, and combines the two noise predictions as
+\begin{equation}
+\hat\epsilon = \epsilon_\theta(z_t,\emptyset) + w\,\big(\epsilon_\theta(z_t,c) - \epsilon_\theta(z_t,\emptyset)\big),
+\end{equation}
+where $w$ is the guidance scale. $w=1$ gives the plain conditional prediction; larger values push the sample further
+toward the prompt.
+
+\subsection{Implementation}
+We used the Hugging Face \texttt{diffusers} implementation of Stable Diffusion v1.5 in fp16. Instead of passing raw
+text to the pipeline, our code encodes the prompt and the empty prompt itself and passes the resulting tensors as
+\texttt{prompt\_embeds} and \texttt{negative\_prompt\_embeds}. This makes the text encoder a separate, replaceable
+component. We checked the integration by comparing against the built-in text path with the same seed; the mean pixel
+difference was 0.0. Every generation is logged with its prompt, seed, sampler, step count, guidance scale, latency
+and CLIPScore. Milestone 1 ran on an Apple M4 GPU at about 29~s per image, which was too slow for evaluation at
+scale, so Milestones 2 and 3 used an NVIDIA T4 on Google Colab.
+
+\subsection{Text encoder choice}
+The U-Net's cross-attention layers were trained only on CLIP ViT-L/14 hidden states, so we expected other encoders
+to fail without retraining. To check this, Milestone 2 replaced the CLIP embedding with BERT-base hidden states.
+BERT-base also produces 768-dimensional token vectors, so the tensors have the right shape. The result was
+unstructured noise (Fig.~\ref{fig:bert}): matching dimensions is not enough when the embedding space differs from
+the one the U-Net was trained on. Using BERT or a GPT model properly would require training at least a projection
+or adapter, which was outside our compute budget. The natural built-in alternative, SD 2.1 with OpenCLIP ViT-H/14,
+has been deprecated by its publisher, so all further experiments use CLIP ViT-L/14.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.7\columnwidth]{clip_vs_bert.jpg}
+\caption{Same prompt (``A large brown dog holding a neon frisbee in his mouth''), seed and settings, conditioned on
+CLIP ViT-L/14 (left) and BERT-base (right) embeddings.}
+\label{fig:bert}
+\end{figure}
+
+\section{Generation Settings (Milestone 2)}
+We tuned settings on 10 prompts: five COCO captions and five new prompts, including two from Milestone 1 that are
+outside COCO's style (a watercolor lighthouse and a bicycle in the rain). In total we logged 263 generations.
+Alignment was measured with CLIPScore using CLIP ViT-B/32, a different model from the generator's encoder, so that
+the generator is not scored by its own text model.
+
+\textbf{Guidance.} With DPM-Solver++, 25 steps and seed 42, we swept $w\in\{1,3,5,7.5,10,15\}$
+(Table~\ref{tab:m2cfg}). Without guidance the images were incoherent and CLIPScore dropped to 29.53. Above $w=3$
+the scores changed by less than one point. At $w\geq10$ the images became oversaturated with visible glow around
+edges, even though CLIPScore kept rising slightly.
+
+\begin{table}[t]
+\caption{Milestone 2 guidance sweep (10 prompts, seed 42)}
+\label{tab:m2cfg}
+\centering\footnotesize
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+$w$ & 1 & 3 & 5 & 7.5 & 10 & 15 \\
+\midrule
+CLIPScore & 29.53 & 32.93 & 32.61 & 32.88 & 33.26 & 33.58 \\
+s / image & 2.5 & 4.1 & 4.1 & 4.2 & 4.3 & 4.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Sampler and steps.} We compared DPM-Solver++, DDIM and Euler at 10, 25 and 50 steps with $w=7.5$
+(Fig.~\ref{fig:sched}). Mean CLIPScore ranged only from 32.49 to 33.03, while latency grew from 1.8~s to 8.4~s per
+image. DPM-Solver++ and Euler converged to nearly the same image by 25 steps, and 50 steps added nothing visible.
+DDIM rendered the frisbee differently from the other two samplers at every step count.
+At 10 steps DPM-Solver++ showed small artifacts that CLIPScore did not penalize. Karras sigma spacing with
+DPM-Solver++ at 25 steps scored 33.01 against 32.88 for the default schedule, a difference within seed noise.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.6\columnwidth]{scheduler_grid.png}
+\caption{Sampler and step count for one prompt, same seed and $w=7.5$. DPM-Solver++ and Euler agree by 25 steps.}
+\label{fig:sched}
+\end{figure}
+
+\textbf{Seed robustness.} Single-seed differences between the best settings were smaller than one point, so we
+repeated the four strongest settings with seeds 0 and 1234 (Table~\ref{tab:seeds}). The seed standard deviation,
+0.33 to 1.11, was larger than the 0.09 spread between the means. The single-seed leads of $w=10$ and of 10 steps did
+not hold up. We kept DPM-Solver++, 25 steps, $w=7.5$ as the final setting: it ties the best means, has low seed
+variance, and avoids both oversaturation and low-step artifacts. The 10-step setting was kept as a candidate for the
+large-scale evaluation because it matched on CLIPScore at less than half the cost.
+
+\begin{table}[t]
+\caption{Mean CLIPScore over seeds 0, 42 and 1234 (10 prompts)}
+\label{tab:seeds}
+\centering\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Setting & Mean & Seed std & s / image \\
+\midrule
+Euler, 25 steps, $w=7.5$ & 32.71 & 0.33 & 4.5 \\
+DPM-Solver++, 10 steps, $w=7.5$ & 32.70 & 0.77 & 1.9 \\
+DPM-Solver++, 25 steps, $w=7.5$ & 32.66 & 0.39 & 4.3 \\
+DPM-Solver++, 25 steps, $w=10$ & 32.62 & 1.11 & 4.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Evaluation (Milestone 3)}
+\subsection{Protocol}
+We compared two configurations that differ only in step count: \textbf{A}, DPM-Solver++ with 25 steps and $w=7.5$
+(the Milestone 2 choice), and \textbf{B}, the same with 10 steps. Generated image $i$ uses caption $i$ and seed
+$42+i$ in both configurations, so every comparison is paired on prompt and initial noise. Generation used fp16 on a
+T4 with batch size 8. The safety checker was disabled during evaluation because flagged outputs are replaced with
+black frames, which would distort FID.
+
+We report four metrics. FID is the Fr\'echet distance between Gaussians fitted to 2048-dimensional Inception-v3
+pool features of the real and generated sets. KID is the squared MMD with a cubic polynomial kernel, averaged over
+100 random subsets and reported $\times1000$. Inception Score uses 10 splits. CLIPScore is
+$100\cdot\max(\cos(\text{image},\text{caption}),0)$ with CLIP ViT-B/32. Paired CLIPScore differences between A and B
+were tested with a Wilcoxon signed-rank test.
+
+\subsection{Sample size}
+We generated 2,048 images per configuration and compared them against all 4,926 real images. FID estimates a
+$2048\times2048$ feature covariance, which is rank-deficient with fewer samples, so 2,048 is the smallest size at
+which FID is well posed. Published COCO results use 10k to 30k samples; at 3.35~s per image, 30k images would take
+about 28 GPU-hours, which we could not afford. Because FID is biased upward at small $N$, we only compare
+configurations at matched $N$, and we measured the remaining drift by recomputing FID on random subsets of 250 to
+2,048 images (three repeats each). As a floor, we computed FID between two disjoint halves of the real set (2,463
+images each), which is roughly the score a perfect generator would get at this sample size.
+
+\subsection{Results}
+Table~\ref{tab:main} gives the main comparison. Both configurations are within 7 to 8 FID points of the real-vs-real
+floor of 25.89, and their Inception Scores approach the real set's 28.49. Configuration A is better on all four
+metrics, but by small margins. The paired CLIPScore difference is $+0.105$ (Wilcoxon $p=0.008$), which is
+statistically significant but practically negligible: A scores higher on only 51.9\% of prompts
+(Fig.~\ref{fig:clipab}). B generates images 2.2$\times$ faster. Side by side, A and B images are nearly identical in
+composition because they start from the same noise (Fig.~\ref{fig:sbs}).
+
+\begin{table}[t]
+\caption{Main metrics, 2,048 generated vs.\ 4,926 real images}
+\label{tab:main}
+\centering\footnotesize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Set & FID$\downarrow$ & KID$\times$1000$\downarrow$ & IS$\uparrow$ & CLIP$\uparrow$ & s/img \\
+\midrule
+Real vs.\ real$^*$ & 25.89 & $-0.05\pm0.09$ & 28.49 & 31.34 & -- \\
+A: 25 steps & 32.94 & $4.71\pm0.48$ & 27.58 & 32.19 & 3.35 \\
+B: 10 steps & 33.58 & $5.05\pm0.41$ & 27.00 & 32.09 & 1.52 \\
+\bottomrule
+\multicolumn{6}{@{}l}{\scriptsize $^*$Two disjoint halves of the real set (2,463 each); IS and CLIP on 2,048 real images.}
+\end{tabular}
+\end{table}
+
+Generated images score higher CLIPScore than the real photos of the same captions (32.19 vs.\ 31.34). We saw the same
+thing on five prompts in Milestone 1. A generated image depicts the caption literally, while a real photo contains a
+lot that the caption does not mention, so the comparison says more about CLIPScore than about image quality.
+
+\textbf{Is 2,048 enough?} FID fell from 121 at 250 images to 32.9 at 2,048 and was still drifting by 6.5 points
+between 1,500 and 2,048 (Table~\ref{tab:conv}, Fig.~\ref{fig:conv}). The absolute FID has therefore not converged.
+The ranking has: A is better than B at every sample size, and the standard deviation across subsets is below 0.13
+from 1,000 images onward, far smaller than the 0.64 gap at 2,048. KID, which is unbiased, stays between 4.5 and 5.1
+at every $N$. We conclude that 2,048 images are enough to compare configurations but not to report an absolute FID
+that could be compared with published numbers.
+
+\begin{table}[t]
+\caption{FID and KID vs.\ sample size (mean $\pm$ std over 3 subsets)}
+\label{tab:conv}
+\centering\footnotesize
+\begin{tabular}{@{}rcccc@{}}
+\toprule
+$N$ & FID (A) & FID (B) & KID (A) & KID (B) \\
+\midrule
+250 & $120.96\pm1.83$ & $121.27\pm1.60$ & 4.53 & 5.04 \\
+500 & $80.25\pm0.76$ & $81.11\pm0.94$ & 4.76 & 4.89 \\
+1,000 & $51.14\pm0.12$ & $51.59\pm0.09$ & 4.51 & 4.87 \\
+1,500 & $39.41\pm0.09$ & $39.88\pm0.08$ & 4.78 & 5.07 \\
+2,048 & 32.94 & 33.58 & 4.70 & 5.08 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{convergence.png}
+\caption{FID (left) falls with sample size because of small-sample bias, while KID (right) stays roughly flat. The
+order of A and B is the same at every $N$.}
+\label{fig:conv}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{clip_ab.png}
+\caption{CLIPScore for A and B on the same 2,048 prompts and seeds (left) and the paired per-prompt difference
+(right).}
+\label{fig:clipab}
+\end{figure}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.82\textwidth]{side_by_side.png}
+\caption{Same caption and seed: real COCO image (top), configuration A with 25 steps (middle) and configuration B
+with 10 steps (bottom), with CLIPScore.}
+\label{fig:sbs}
+\end{figure*}
+
+\subsection{Guidance sensitivity}
+We generated 300 images at each $w\in\{1,3,5,7.5,10,15\}$ with configuration A's other settings and the first 300
+captions; the $w=7.5$ images are reused from configuration A. We had planned 500 per setting but reduced it because
+of GPU limits. At 300 images FID is heavily biased, so FID@300 is only compared within the sweep and KID is the main
+realism metric.
+
+Table~\ref{tab:sweep} and Fig.~\ref{fig:sweep} show the trade-off described in~\cite{ho2022cfg}. Without guidance
+every metric is poor. Realism is best at $w=3$ (KID 1.71) and gets steadily worse as guidance increases, reaching
+6.86 at $w=15$. CLIPScore rises with $w$ but gains only 0.23 beyond $w=7.5$. Our default of $w=7.5$ is therefore a
+compromise that favors alignment; $w=3$ to 5 gives more realistic and varied images at a cost of 0.1 to 0.6
+CLIPScore. Fig.~\ref{fig:ggrid} shows the effect on four captions. The Inception Scores in the sweep ($\approx13.7$)
+are lower than in Table~\ref{tab:main} because IS is also biased downward at small sample sizes.
+
+\begin{table}[t]
+\caption{Guidance sweep (300 images per setting)}
+\label{tab:sweep}
+\centering\footnotesize
+\begin{tabular}{@{}rcccc@{}}
+\toprule
+$w$ & FID@300$\downarrow$ & KID$\times$1000$\downarrow$ & IS$\uparrow$ & CLIP$\uparrow$ \\
+\midrule
+1.0 & 128.50 & $16.35\pm2.28$ & 9.52 & 27.80 \\
+3.0 & 107.70 & $1.71\pm0.36$ & 13.47 & 31.25 \\
+5.0 & 109.79 & $3.16\pm0.68$ & 13.79 & 31.71 \\
+7.5 & 110.40 & $4.84\pm0.84$ & 13.73 & 31.83 \\
+10.0 & 111.65 & $5.98\pm0.99$ & 12.91 & 32.04 \\
+15.0 & 114.12 & $6.86\pm0.93$ & 13.56 & 32.06 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{guidance_curves.png}
+\caption{Guidance sweep. CLIPScore levels off above $w=7.5$ (left), KID gets worse above $w=3$ (middle), and the
+right panel plots FID@300 against CLIPScore for each $w$.}
+\label{fig:sweep}
+\end{figure*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\columnwidth]{guidance_grid.png}
+\caption{Four captions at $w\in\{1,3,5,7.5,10,15\}$, same seed per row.}
+\label{fig:ggrid}
+\end{figure}
+
+\subsection{Qualitative alignment}
+Distribution metrics say nothing about whether a particular image matches its prompt, and CLIPScore had already
+missed an absent object in Milestone 1 (the bananas in ``a row of beer bottles and bananas''). We therefore wrote 15
+prompts in five categories that target known failure modes~\cite{huang2023t2icompbench}: single objects, counting,
+spatial relations, attribute binding and unusual compositions. Each prompt was generated with four seeds using
+configuration A, giving 60 images, which we checked by eye. Table~\ref{tab:qual} gives the counts of prompt-correct
+images with the mean CLIPScore of each category.
+
+\begin{table}[t]
+\caption{Qualitative prompts by category (3 prompts $\times$ 4 seeds)}
+\label{tab:qual}
+\centering\footnotesize
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Category & CLIPScore (mean $\pm$ std) & Correct \\
+\midrule
+Single object & $32.16\pm0.95$ & 12/12 \\
+Counting & $31.05\pm2.35$ & 8/12 \\
+Spatial relation & $31.05\pm3.84$ & 3/12 \\
+Attribute binding & $32.88\pm3.61$ & 4/12 \\
+Composition & $35.23\pm2.13$ & 5/12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Single objects were always correct, although the text on the school bus was garbled. Counting succeeded in 8 of 12
+images; ``four people standing on a beach'' sometimes produced three. Spatial relations failed most often. ``A red
+ball to the left of a blue box'' failed for all four seeds, and ``a cat sitting under a wooden chair'' tended to put
+the cat on or beside the chair. Attribute binding showed color leakage between objects: one seed of ``a man in a green shirt
+holding a yellow umbrella'' gave the man a yellow shirt, and one seed of ``a blue car next to a red bicycle''
+produced a red car. For
+``a horse riding an astronaut,'' all four seeds show an astronaut riding a horse (Fig.~\ref{fig:comp}). The model
+falls back to the arrangement that is common in its training data.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\columnwidth]{qual_composition.png}
+\caption{Composition prompts, four seeds each, with CLIPScore. Every ``horse riding an astronaut'' sample reverses
+the roles.}
+\label{fig:comp}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\columnwidth]{qual_spatial.png}
+\caption{Spatial-relation prompts, four seeds each, with CLIPScore.}
+\label{fig:spatial}
+\end{figure}
+
+CLIPScore did not track these failures. The composition category had the highest mean CLIPScore (35.23) even though
+every horse image reversed the roles, with scores up to 38.2. A ``four people'' image containing three people scored
+33.3 and outscored a correct one at 31.8. In the spatial category the scores of correct and incorrect images
+overlapped heavily (Fig.~\ref{fig:spatial}). This is consistent with the finding that CLIP-like models treat
+captions largely as bags of words~\cite{yuksekgonul2023bow}: the score rewards the presence of the mentioned
+objects, not their number, position or role.
+
+These counts come from a single inspection pass rather than independent ratings. The notebook includes a template
+for structured per-image ratings (objects, counts, relations, attributes) by each team member, but we did not
+complete it, so we cannot report inter-rater agreement or a correlation between human ratings and CLIPScore.
+
+\section{Gallery and Interactive Demo}
+\textbf{Gallery.} Fig.~\ref{fig:gallery} shows the ten final Milestone 2 images, generated with the chosen settings
+and seed 42. We include all ten rather than the best few, because the failures are part of the result: (b) leaves
+out the bananas, (c) has the frisbee in front of the dog's mouth rather than in it, and (d) shows no rain. The
+remaining images follow their prompts closely, including the non-photographic watercolor in (e). Further grids for
+every qualitative category are in the repository.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{gallery_final.jpg}
+\caption{Gallery: final settings (DPM-Solver++, 25 steps, $w=7.5$, seed 42). Prompts: (a) a man carrying a bag
+walking down the train tracks; (b) a row of beer bottles and bananas on a wooden counter; (c) a large brown dog
+holding a neon frisbee in his mouth; (d) a red vintage bicycle leaning against a brick wall in the rain; (e) a
+watercolor painting of a lighthouse at sunset; (f) a plate of pasta with tomato sauce and basil on a table; (g) two
+children flying a kite on a beach; (h) a black cat sleeping on a laptop keyboard; (i) a city bus stopped at a traffic
+light on a rainy street; (j) a snowy mountain village at night with warm lights in the windows.}
+\label{fig:gallery}
+\end{figure*}
+
+\textbf{Demo.} For the final presentation we built a Gradio web app that runs the same pipeline on a Colab T4 and is
+reachable through a temporary public link. It has four tabs. \emph{Create} generates an image from any prompt in
+fast (10 steps), quality (25) or detailed (40) mode and reports its CLIPScore against our project average of 32.2.
+\emph{Compare strength} renders one prompt and seed at $w=1$, 3, 7.5 and 15 side by side. \emph{Fast vs quality}
+renders our two evaluated configurations with the same seed and reports the measured speed-up. \emph{About}
+summarizes the pipeline, the evaluation table and the known failure modes. A 25-step image takes about 3.5~s.
+Unlike the evaluation runs, the demo keeps the safety checker enabled, since anyone with the link can submit a
+prompt.
+
+\section{Discussion and Limitations}
+\textbf{Compute.} Compute shaped most of our decisions. The Apple M4 was about 9$\times$ slower than a T4, Colab
+sessions had time limits, and the guidance sweep had to be cut from 500 to 300 images per setting. Our sample sizes
+are enough to rank configurations but not to report FID values comparable with the literature.
+
+\textbf{One model.} We studied a single model at a single resolution. SD v1.5 is a 2022 model, and newer models with
+larger text encoders follow prompts better~\cite{saharia2022imagen}. We expect the evaluation method, and the gap
+between CLIPScore and visual correctness, to carry over, but we did not test that.
+
+\textbf{Alignment judgments.} Our qualitative set is small (15 prompts, 60 images) and was checked in one pass.
+Compositional benchmarks such as T2I-CompBench~\cite{huang2023t2icompbench} or GenEval~\cite{ghosh2023geneval},
+which check counts and positions with detectors, would give a more objective and larger-scale measure, and structured
+ratings by several people would let us quantify where CLIPScore disagrees with humans.
+
+\textbf{Fixes we did not try.} The failures we found have known partial remedies: layout conditioning with boxes or
+control images, attention-based guidance such as Attend-and-Excite~\cite{chefer2023attend}, and stronger text
+encoders. Testing these was beyond the scope of an evaluation study with a frozen model, but the 15-prompt set and
+the paired-seed protocol would make such a comparison straightforward.
+
+\section{Ethical Reflection}
+\textbf{Training data and consent.} Stable Diffusion was trained on LAION, a web-scraped collection of image-text
+pairs~\cite{schuhmann2022laion}. The people who made those images, including artists whose styles the model can
+imitate, were not asked. Audits of LAION have also found explicit and stereotyped content~\cite{birhane2021multimodal}.
+We did not train the model, but every image we generate depends on that data, and the questions of consent, credit
+and compensation remain open. Diffusion models can also reproduce near-copies of training images
+\cite{somepalli2023forgery,carlini2023extracting}; we did not test our outputs for memorization, so we would not
+treat them as free of copyright concerns.
+
+\textbf{Bias.} Text-to-image models have been shown to amplify demographic stereotypes, for example in the
+appearance of people associated with particular jobs~\cite{bianchi2023stereotypes}. COCO captions describe people in
+everyday scenes with labels such as ``a man'' or ``a woman,'' and our evaluation did not measure how the model
+renders gender, age or skin tone. A good FID only says that the generated set resembles COCO statistically, which
+includes COCO's own skews; it says nothing about fairness.
+
+\textbf{Misuse.} The same pipeline that draws a school bus can produce realistic images of events that never
+happened. Our demo kept the safety checker on because it is public, but the checker is a simple post-hoc classifier
+that blocks some harmless images and is easy to remove; we removed it ourselves for evaluation. This is a reminder
+that open weights put the responsibility for safeguards on whoever runs the model.
+
+\textbf{Evaluation as an ethical issue.} Our main finding has an ethical side. CLIPScore rated wrong images highly,
+and a team that relied on it alone would overstate how well its system follows instructions. Reporting several
+metrics, stating sample sizes and their limits, and showing failure cases next to successes, as in our gallery, are
+small steps toward honest reporting.
+
+\textbf{Energy and data handling.} Our evaluation used roughly 4.5 GPU-hours on a T4 (about 0.3~kWh at the card's
+70~W rating), excluding feature extraction and interrupted sessions. This is small, but it scales quickly at
+published sample sizes and with larger models. COCO images are under Flickr terms and the annotations under CC BY
+4.0; our repository contains code, captions, metrics and generated images, and does not redistribute the
+COCO dataset; real photos appear only in a few comparison figures.
+
+\section{Conclusion}
+We connected a CLIP text encoder to a frozen Stable Diffusion v1.5 model, tuned its settings, and evaluated it on
+COCO with four metrics and a targeted qualitative study. The practical results are that 10 DPM-Solver++ steps are
+nearly as good as 25 at more than twice the speed, and that guidance around $w=7.5$ captures most of the alignment
+benefit while $w=3$ to 5 gives more realistic images. The model renders single objects reliably but fails on
+counts, positions, attribute binding and unusual roles. CLIPScore does not see these failures and sometimes rewards
+them, so text-to-image systems should be evaluated with several metrics and with direct inspection of the images,
+not with an alignment score alone.
+
+\bibliographystyle{IEEEtran}
+\begin{thebibliography}{99}
+\bibitem{ho2020ddpm} J. Ho, A. Jain, and P. Abbeel, ``Denoising diffusion probabilistic models,'' in \emph{Proc.
+NeurIPS}, 2020.
+\bibitem{rombach2022ldm} R. Rombach, A. Blattmann, D. Lorenz, P. Esser, and B. Ommer, ``High-resolution image
+synthesis with latent diffusion models,'' in \emph{Proc. CVPR}, 2022.
+\bibitem{schuhmann2022laion} C. Schuhmann \emph{et al.}, ``LAION-5B: An open large-scale dataset for training next
+generation image-text models,'' in \emph{Proc. NeurIPS Datasets and Benchmarks}, 2022.
+\bibitem{song2021ddim} J. Song, C. Meng, and S. Ermon, ``Denoising diffusion implicit models,'' in \emph{Proc.
+ICLR}, 2021.
+\bibitem{lu2022dpmpp} C. Lu, Y. Zhou, F. Bao, J. Chen, C. Li, and J. Zhu, ``DPM-Solver++: Fast solver for guided
+sampling of diffusion probabilistic models,'' arXiv:2211.01095, 2022.
+\bibitem{karras2022edm} T. Karras, M. Aittala, T. Aila, and S. Laine, ``Elucidating the design space of
+diffusion-based generative models,'' in \emph{Proc. NeurIPS}, 2022.
+\bibitem{radford2021clip} A. Radford \emph{et al.}, ``Learning transferable visual models from natural language
+supervision,'' in \emph{Proc. ICML}, 2021.
+\bibitem{ho2022cfg} J. Ho and T. Salimans, ``Classifier-free diffusion guidance,'' arXiv:2207.12598, 2022.
+\bibitem{saharia2022imagen} C. Saharia \emph{et al.}, ``Photorealistic text-to-image diffusion models with deep
+language understanding,'' in \emph{Proc. NeurIPS}, 2022.
+\bibitem{heusel2017fid} M. Heusel, H. Ramsauer, T. Unterthiner, B. Nessler, and S. Hochreiter, ``GANs trained by a
+two time-scale update rule converge to a local Nash equilibrium,'' in \emph{Proc. NeurIPS}, 2017.
+\bibitem{chong2020unbiased} M. J. Chong and D. Forsyth, ``Effectively unbiased FID and Inception Score and where to
+find them,'' in \emph{Proc. CVPR}, 2020.
+\bibitem{binkowski2018kid} M. Bi\'nkowski, D. J. Sutherland, M. Arbel, and A. Gretton, ``Demystifying MMD GANs,''
+in \emph{Proc. ICLR}, 2018.
+\bibitem{salimans2016is} T. Salimans, I. Goodfellow, W. Zaremba, V. Cheung, A. Radford, and X. Chen, ``Improved
+techniques for training GANs,'' in \emph{Proc. NeurIPS}, 2016.
+\bibitem{hessel2021clipscore} J. Hessel, A. Holtzman, M. Forbes, R. Le Bras, and Y. Choi, ``CLIPScore: A
+reference-free evaluation metric for image captioning,'' in \emph{Proc. EMNLP}, 2021.
+\bibitem{yuksekgonul2023bow} M. Yuksekgonul, F. Bianchi, P. Kalluri, D. Jurafsky, and J. Zou, ``When and why
+vision-language models behave like bags-of-words, and what to do about it?'' in \emph{Proc. ICLR}, 2023.
+\bibitem{huang2023t2icompbench} K. Huang, K. Sun, E. Xie, Z. Li, and X. Liu, ``T2I-CompBench: A comprehensive
+benchmark for open-world compositional text-to-image generation,'' in \emph{Proc. NeurIPS}, 2023.
+\bibitem{ghosh2023geneval} D. Ghosh, H. Hajishirzi, and L. Schmidt, ``GenEval: An object-focused framework for
+evaluating text-to-image alignment,'' in \emph{Proc. NeurIPS Datasets and Benchmarks}, 2023.
+\bibitem{chefer2023attend} H. Chefer, Y. Alaluf, Y. Vinker, L. Wolf, and D. Cohen-Or, ``Attend-and-Excite:
+Attention-based semantic guidance for text-to-image diffusion models,'' \emph{ACM Trans. Graph.}, vol. 42, no. 4,
+2023.
+\bibitem{lin2014coco} T.-Y. Lin \emph{et al.}, ``Microsoft COCO: Common objects in context,'' in \emph{Proc. ECCV},
+2014.
+\bibitem{birhane2021multimodal} A. Birhane, V. U. Prabhu, and E. Kahembwe, ``Multimodal datasets: Misogyny,
+pornography, and malignant stereotypes,'' arXiv:2110.01963, 2021.
+\bibitem{somepalli2023forgery} G. Somepalli, V. Singla, M. Goldblum, J. Geiping, and T. Goldstein, ``Diffusion art
+or digital forgery? Investigating data replication in diffusion models,'' in \emph{Proc. CVPR}, 2023.
+\bibitem{carlini2023extracting} N. Carlini \emph{et al.}, ``Extracting training data from diffusion models,'' in
+\emph{Proc. USENIX Security}, 2023.
+\bibitem{bianchi2023stereotypes} F. Bianchi \emph{et al.}, ``Easily accessible text-to-image generation amplifies
+demographic stereotypes at large scale,'' in \emph{Proc. ACM FAccT}, 2023.
+\end{thebibliography}
+
+\end{document}
